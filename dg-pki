@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# dg-pki: DG's update-signing PKI, run by hand on the owner's Mac. All keys ML-DSA-87, passphrase-encrypted.
+#
+#   Root CA R1 (20 y) ─┬─ Release CA 1 (10 y) ── Release Signing N: signs jars (code signing)
+#                      ├─ Manifest CA 1 (10 y) ── Manifest Signing N: signs branch-manifest entries (DG manifest signing)
+#                      └─ CRL Signer 1 (10 y): signs the indirect CRL (14 days) for both CAs and their signing certs
+#   Signing keys live in this Mac's Secure Enclave (Touch ID per signature), valid to their CA's end.
+#   The root's own CRL (13 months) covers only the CRL signer. CRLs are published to pki.dungeons.guide (GitHub Pages).
+#
+# Commands (see usage below). Files live in $DG_PKI_HOME (default ~/.dg-pki), mode 700.
+set -euo pipefail
+
+HOME_DIR=${DG_PKI_HOME:-$HOME/.dg-pki}
+OPENSSL=${DG_PKI_OPENSSL:-/opt/homebrew/opt/openssl/bin/openssl}
+PKI_URL=https://pki.dungeons.guide   # where publish puts CRLs; not written into certificates
+PKI_REPO=git@github.com:Dungeons-Guide/pki.git
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ORG="Dungeons Guide"
+BC_VERSION=1.87
+BC_JARS=( # Maven Central, checked by SHA-256
+  "bcprov-jdk18on 12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa"
+  "bcpkix-jdk18on a44be2660d72ed88673372b8cc2d53a25a5aaf27122fb803ed93f07147536aa1"
+  "bcutil-jdk18on af46dd381553fdc466cd0c18f8bf2144c7dbcb7337eee3e16cab15e96613ddf0"
+)
+INDIRECT_CRL_DAYS=14
+ROOT_CRL_DAYS=395
+# The root's passphrase is the owner's own, typed whenever the root signs and stored nowhere. The other keys get random
+# passphrases (256 bits), kept in $HOME_DIR/passphrases.enc, encrypted with a vault passphrase the owner chooses and
+# types once per command (AES-256-CBC, PBKDF2 600k).
+VAULT=$HOME_DIR/passphrases.enc
+VAULT_PASS=""
+MANIFEST_SIGNING_OID=2.25.323445797764715714143620364584188325980   # extended key usage: DG manifest signing
+DEPLOY_KEY=$HOME_DIR/deploy_key   # push access to Dungeons-Guide/pki only
+SE=$HOME_DIR/bin/dg-pki-se         # built from DgSecureEnclave.swift
+
+die() { echo "dg-pki: $*" >&2; exit 1; }
+need() { [ -f "$HOME_DIR/$1" ] || die "missing $HOME_DIR/$1 (run ${2:-the matching init} first)"; }
+absent() { [ ! -e "$HOME_DIR/$1" ] || die "$HOME_DIR/$1 already exists; refusing to overwrite it"; }
+
+# Test runs only: DG_PKI_TEST_PASS is the root's and the vault's passphrase, with no prompts. Never for real keys.
+typed() { # prompt: a passphrase typed at the terminal
+  [ -t 0 ] || die "no terminal to ask for: $1"
+  local v; read -rsp "$1: " v; echo >&2; echo "$v"
+}
+vault_read() { [ -f "$VAULT" ] || return 0; VP=$VAULT_PASS "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass env:VP -in "$VAULT"; }
+unlock() { # asks for the vault passphrase once (choosing it when there's no vault yet); call in the main shell
+  [ -n "$VAULT_PASS" ] && return
+  if [ -n "${DG_PKI_TEST_PASS:-}" ]; then VAULT_PASS=$DG_PKI_TEST_PASS
+  elif [ -f "$VAULT" ]; then VAULT_PASS=$(typed "Vault passphrase")
+  else
+    VAULT_PASS=$(typed "Choose the vault passphrase (it unlocks the generated key passphrases)")
+    [ -n "$VAULT_PASS" ] && [ "$VAULT_PASS" = "$(typed "Again")" ] || die "the passphrases are empty or don't match"
+  fi
+  vault_read > /dev/null 2>&1 || die "wrong vault passphrase"
+}
+passphrase() { # key name: its passphrase on stdout (the root's typed; others from the vault)
+  if [ "$1" = root ]; then
+    if [ -n "${DG_PKI_TEST_PASS:-}" ]; then echo "$DG_PKI_TEST_PASS"; else typed "Root key passphrase"; fi
+    return
+  fi
+  [ -n "$VAULT_PASS" ] || die "internal: vault not unlocked"
+  local v; v=$(vault_read | awk -v k="$1" '$1 == k { print $2 }')
+  [ -n "$v" ] || die "no passphrase for $1 in $VAULT"
+  echo "$v"
+}
+
+setup() {
+  [ -x "$OPENSSL" ] || die "no OpenSSL at $OPENSSL (brew install openssl)"
+  "$OPENSSL" list -signature-algorithms | grep -qi ml-dsa-87 || die "$OPENSSL has no ML-DSA-87"
+  mkdir -p "$HOME_DIR" && chmod 700 "$HOME_DIR"
+  [ -f "$HOME_DIR/revoked.txt" ] || printf '# serial-hex issuer-label revoked-at reason\n' > "$HOME_DIR/revoked.txt"
+  write_config
+}
+
+write_config() {
+  cat > "$HOME_DIR/openssl.cnf" <<EOF
+[req]
+distinguished_name = dn
+[dn]
+[root]
+basicConstraints = critical,CA:TRUE,pathlen:1
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[crl_signer]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+[release_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+crlDistributionPoints = crldp
+[signing]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = codeSigning
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+crlDistributionPoints = crldp
+[manifest_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign
+extendedKeyUsage = $MANIFEST_SIGNING_OID
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+crlDistributionPoints = crldp
+[manifest_signing]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = $MANIFEST_SIGNING_OID
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+crlDistributionPoints = crldp
+# Revocation of both CAs and their signing certificates is delegated to the CRL signer. No URL: clients and the server
+# know where CRLs are published, so hosting can change without re-issuing certificates.
+[crldp]
+CRLissuer = dirName:crl_signer_dn
+[crl_signer_dn]
+O = $ORG
+CN = Dungeons Guide CRL Signer 1
+EOF
+}
+
+subject() { echo "/O=$ORG/CN=$1"; }
+serial() { echo "0x$("$OPENSSL" rand -hex 16)"; }
+new_key() { # name: the root's passphrase chosen by the owner; any other random, into the vault
+  local pass
+  if [ "$1" = root ]; then
+    if [ -n "${DG_PKI_TEST_PASS:-}" ]; then pass=$DG_PKI_TEST_PASS
+    else
+      pass=$(typed "Choose the root key's passphrase")
+      [ -n "$pass" ] && [ "$pass" = "$(typed "Again")" ] || die "the passphrases are empty or don't match"
+    fi
+  else
+    unlock
+    pass=$("$OPENSSL" rand -base64 32)
+    { vault_read | awk -v k="$1" '$1 != k'; echo "$1 $pass"; } | VP=$VAULT_PASS "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 600000 \
+      -salt -pass env:VP -out "$VAULT.new"
+    chmod 600 "$VAULT.new" && mv "$VAULT.new" "$VAULT"
+  fi
+  DG_PKI_KEYPASS=$pass "$OPENSSL" genpkey -algorithm ML-DSA-87 -aes-256-cbc -pass env:DG_PKI_KEYPASS -out "$HOME_DIR/$1.key"
+  chmod 600 "$HOME_DIR/$1.key"
+}
+issue() { # name, CN, extension section, issuer name, days
+  local csr="$HOME_DIR/$1.csr"
+  DG_PKI_KEYPASS=$(passphrase "$1") "$OPENSSL" req -new -key "$HOME_DIR/$1.key" -passin env:DG_PKI_KEYPASS \
+    -subj "$(subject "$2")" -config "$HOME_DIR/openssl.cnf" -out "$csr"
+  [ "$4" = root ] && echo "To issue $1, the root signs:" >&2
+  DG_PKI_KEYPASS=$(passphrase "$4") "$OPENSSL" x509 -req -in "$csr" -CA "$HOME_DIR/$4.pem" -CAkey "$HOME_DIR/$4.key" -passin env:DG_PKI_KEYPASS -set_serial "$(serial)" \
+    -days "$5" -extfile "$HOME_DIR/openssl.cnf" -extensions "$3" -out "$HOME_DIR/$1.pem"
+  rm -f "$csr"
+  show "$1"
+}
+days_left() { # name: whole days until the certificate expires
+  local end; end=$("$OPENSSL" x509 -in "$HOME_DIR/$1.pem" -noout -enddate | cut -d= -f2)
+  echo $(( ($(date -j -u -f "%b %e %H:%M:%S %Y %Z" "$end" +%s) - $(date -u +%s)) / 86400 ))
+}
+se_tool() { # builds the Secure Enclave signer when it's missing or its source changed
+  local src="$HERE/DgSecureEnclave.swift" stamp="$HOME_DIR/bin/dg-pki-se.sha256" sum
+  sum=$(shasum -a 256 "$src" | cut -c1-64)
+  if [ ! -x "$SE" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$sum" ]; then
+    mkdir -p "$HOME_DIR/bin"
+    swiftc -O "$src" -o "$SE" >&2 || die "can't build $src (needs macOS 26 and its Command Line Tools)"
+    echo "$sum" > "$stamp"
+  fi
+}
+show() { "$OPENSSL" x509 -in "$HOME_DIR/$1.pem" -noout -subject -issuer -serial -enddate | sed "s/^/  $1: /"; }
+
+bc_classpath() {
+  local lib="$HOME_DIR/lib" cp="" name sum jar
+  mkdir -p "$lib"
+  for entry in "${BC_JARS[@]}"; do
+    name=${entry% *} sum=${entry#* } jar="$lib/$name-$BC_VERSION.jar"
+    if [ ! -f "$jar" ] || [ "$(shasum -a 256 "$jar" | cut -c1-64)" != "$sum" ]; then
+      curl -fsSL -o "$jar.part" "https://repo1.maven.org/maven2/org/bouncycastle/$name/$BC_VERSION/$name-$BC_VERSION.jar"
+      [ "$(shasum -a 256 "$jar.part" | cut -c1-64)" = "$sum" ] || { rm -f "$jar.part"; die "$name: checksum mismatch"; }
+      mv "$jar.part" "$jar"
+    fi
+    cp="$cp${cp:+:}$jar"
+  done
+  echo "$cp"
+}
+crl() { # mode, signer, days, out, labels...
+  local mode=$1 signer=$2 days=$3 out=$4; shift 4
+  local cp; cp=$(bc_classpath)
+  local pass; pass=$(passphrase "$signer")
+  DG_PKI_PASS=$pass java -cp "$cp" "$HERE/DgCrl.java" "$mode" "$HOME_DIR/$signer.pem" "$HOME_DIR/$signer.key" "$days" \
+    "$HOME_DIR/revoked.txt" "$HOME_DIR/$out" "$@"
+  "$OPENSSL" crl -in "$HOME_DIR/$out" -noout -issuer -lastupdate -nextupdate | sed "s/^/  $out: /"
+}
+# Signing keys: <kind> is signing (jars, under the Release CA) or manifest-signing (manifests, under the Manifest CA).
+signer_ca() { [ "$1" = signing ] && echo release-ca || echo manifest-ca; }
+signer_cn() { [ "$1" = signing ] && echo "Dungeons Guide Release Signing" || echo "Dungeons Guide Manifest Signing"; }
+signer_section() { [ "$1" = signing ] && echo signing || echo manifest_signing; }
+sign_file() { # kind, in, out: Touch ID (or the login password) for each signature
+  se_tool
+  "$SE" sign "$HOME_DIR/$1.se" "$2" "$3"
+  "$OPENSSL" pkeyutl -verify -rawin -pubin -inkey "$HOME_DIR/$1-pub.pem" -in "$2" -sigfile "$3" > /dev/null || die "signature check failed"
+}
+init_signer() { # kind: a Secure Enclave key, certified by its CA as "<CN> <n>"
+  local kind=$1 ca; ca=$(signer_ca "$1")
+  setup; unlock; need "$ca.pem" "init-$ca"
+  [ ! -e "$HOME_DIR/$kind.pem" ] || die "$kind.pem exists: retire-$kind it first"
+  local left; left=$(days_left "$ca"); [ "$left" -gt 0 ] || die "the $ca has expired"
+  local n=1; [ -d "$HOME_DIR/retired" ] && n=$(( $(find "$HOME_DIR/retired" -name "$kind.pem" | wc -l) + 1 ))
+  se_tool
+  rm -f "$HOME_DIR/$kind.se" "$HOME_DIR/$kind-pub.pem"
+  "$SE" create "$HOME_DIR/$kind.se" "$HOME_DIR/$kind-pub.pem"
+  DG_PKI_KEYPASS=$(passphrase "$ca") "$OPENSSL" x509 -new -force_pubkey "$HOME_DIR/$kind-pub.pem" \
+    -subj "$(subject "$(signer_cn "$kind") $n")" -CA "$HOME_DIR/$ca.pem" -CAkey "$HOME_DIR/$ca.key" \
+    -passin env:DG_PKI_KEYPASS -set_serial "$(serial)" -days "$(( left < 3652 ? left : 3652 ))" \
+    -extfile "$HOME_DIR/openssl.cnf" -extensions "$(signer_section "$kind")" -out "$HOME_DIR/$kind.pem"
+  show "$kind"
+  cat "$HOME_DIR/$kind.pem" "$HOME_DIR/$ca.pem" > "$HOME_DIR/$kind-chain.pem"
+}
+retire_signer() { # kind, reason: revokes the certificate and destroys its key, for init-<kind> to replace
+  local kind=$1
+  [ -n "${2:-}" ] || die "usage: retire-$kind <superseded|keyCompromise|cessationOfOperation>"
+  setup; need "$kind.pem" "init-$kind"
+  "$0" revoke "$HOME_DIR/$kind.pem" "$2"
+  local d; d="$HOME_DIR/retired/$("$OPENSSL" x509 -in "$HOME_DIR/$kind.pem" -noout -serial | cut -d= -f2)"
+  mkdir -p "$d" && mv "$HOME_DIR/$kind.pem" "$d/$kind.pem"
+  rm -f "$HOME_DIR/$kind.key" "$HOME_DIR/$kind.se" "$HOME_DIR/$kind-pub.pem" "$HOME_DIR/$kind-chain.pem"
+  echo "Retired to $d. Next: dg-pki init-$kind, then dg-pki crl and dg-pki publish"
+}
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+  init-root)
+    setup; absent root.key
+    new_key root
+    DG_PKI_KEYPASS=$(passphrase root) "$OPENSSL" req -x509 -new -key "$HOME_DIR/root.key" -passin env:DG_PKI_KEYPASS -subj "$(subject "Dungeons Guide Root CA R1")" \
+      -set_serial "$(serial)" -days 7305 -config "$HOME_DIR/openssl.cnf" -extensions root -out "$HOME_DIR/root.pem"
+    show root
+    echo "Server trust root (DG_UPDATES_RELEASE_ROOTS): $HOME_DIR/root.pem" ;;
+  init-crl-signer)
+    setup; unlock; need root.pem init-root; absent crl-signer.key
+    new_key crl-signer
+    issue crl-signer "Dungeons Guide CRL Signer 1" crl_signer root 3652
+    ;;
+  init-release-ca)
+    setup; unlock; need root.pem init-root; absent release-ca.key
+    new_key release-ca
+    issue release-ca "Dungeons Guide Release CA 1" release_ca root 3652 ;;
+  init-manifest-ca)
+    setup; unlock; need root.pem init-root; absent manifest-ca.key
+    new_key manifest-ca
+    issue manifest-ca "Dungeons Guide Manifest CA 1" manifest_ca root 3652 ;;
+  init-signing) init_signer signing ;;
+  init-manifest-signing) init_signer manifest-signing ;;
+  retire-signing) retire_signer signing "${1:-}" ;;
+  retire-manifest-signing) retire_signer manifest-signing "${1:-}" ;;
+  revoke) # cert.pem reason
+    [ $# -eq 2 ] || die "usage: revoke <cert.pem> <keyCompromise|superseded|cessationOfOperation|affiliationChanged>"
+    setup
+    issuer=$("$OPENSSL" x509 -in "$1" -noout -issuer -nameopt RFC2253)
+    label=""
+    for l in root release-ca manifest-ca; do
+      [ -f "$HOME_DIR/$l.pem" ] && [ "${issuer#issuer=}" = "$("$OPENSSL" x509 -in "$HOME_DIR/$l.pem" -noout -subject -nameopt RFC2253 | cut -d= -f2-)" ] && label=$l
+    done
+    [ -n "$label" ] || die "$1 wasn't issued by the root, the Release CA or the Manifest CA"
+    s=$("$OPENSSL" x509 -in "$1" -noout -serial | cut -d= -f2)
+    grep -qi "^$s " "$HOME_DIR/revoked.txt" && die "already revoked"
+    echo "$s $label $(date -u +%Y-%m-%dT%H:%M:%SZ) $2" >> "$HOME_DIR/revoked.txt"
+    echo "Revoked $s (issued by $label). Now: dg-pki crl$([ "$label" = root ] && echo ' and dg-pki crl-root'), then dg-pki publish" ;;
+  crl) # the indirect CRL
+    setup; unlock; need crl-signer.pem init-crl-signer; need release-ca.pem init-release-ca
+    labels=(root="$HOME_DIR/root.pem" release-ca="$HOME_DIR/release-ca.pem")
+    [ -f "$HOME_DIR/manifest-ca.pem" ] && labels+=(manifest-ca="$HOME_DIR/manifest-ca.pem")
+    crl indirect crl-signer "$INDIRECT_CRL_DAYS" crl.pem "${labels[@]}" ;;
+  crl-root) # the root's CRL, yearly
+    setup; need root.pem init-root
+    crl direct root "$ROOT_CRL_DAYS" root-crl.pem root="$HOME_DIR/root.pem" ;;
+  init-publish) # deploy key that may push to Dungeons-Guide/pki (and nothing else)
+    setup; absent deploy_key
+    ssh-keygen -q -t ed25519 -N "" -C "dg-pki publish" -f "$DEPLOY_KEY"
+    if command -v gh >/dev/null; then gh repo deploy-key add "$DEPLOY_KEY.pub" --repo Dungeons-Guide/pki --allow-write --title "dg-pki publish"
+    else echo "Add $DEPLOY_KEY.pub to Dungeons-Guide/pki as a deploy key with write access"; fi ;;
+  publish) # CRLs (DER) and the public certificates to pki.dungeons.guide, one commit per publication
+    need crl.pem crl; need root-crl.pem crl-root; need deploy_key init-publish
+    site=$HOME_DIR/site
+    export GIT_SSH_COMMAND="ssh -i '$DEPLOY_KEY' -o IdentitiesOnly=yes"
+    if [ -d "$site/.git" ]; then git -C "$site" pull -q --ff-only; else git clone -q "$PKI_REPO" "$site"; fi
+    "$OPENSSL" crl -in "$HOME_DIR/crl.pem" -outform DER -out "$site/crl.crl"
+    "$OPENSSL" crl -in "$HOME_DIR/root-crl.pem" -outform DER -out "$site/root.crl"
+    for n in root crl-signer release-ca manifest-ca; do [ -f "$HOME_DIR/$n.pem" ] && cp "$HOME_DIR/$n.pem" "$site/$n.pem"; done
+    git -C "$site" add -A
+    git -C "$site" -c user.name="dg-pki" -c user.email="dg-pki@dungeons.guide" commit -qm "Publish $(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
+    git -C "$site" push -q
+    echo "Published to $PKI_URL" ;;
+  sign) # file: writes file.sig (raw ML-DSA-87) next to it; the chain is signing-chain.pem
+    [ $# -eq 1 ] || die "usage: sign <file>"
+    need signing.se init-signing
+    sign_file signing "$1" "$1.sig"
+    echo "Signed: $1.sig (chain: $HOME_DIR/signing-chain.pem, policy dg-release)" ;;
+  sign-json) # file: the dg-release signature object, as JSON on stdout (for builds); everything else goes to stderr
+    [ $# -eq 1 ] && [ -f "$1" ] || die "usage: sign-json <file>"
+    need signing.se init-signing
+    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    sign_file signing "$1" "$t/sig" >&2
+    python3 -c 'import json,sys,base64; print(json.dumps({"policy": "dg-release", "signature": base64.b64encode(open(sys.argv[1],"rb").read()).decode(), "certificateChain": open(sys.argv[2]).read()}))' \
+      "$t/sig" "$HOME_DIR/signing-chain.pem" ;;
+  sign-branch) # branch, mandatory, default: the branch manifest's signedPayload (pasted in the panel)
+    [ $# -eq 3 ] && [[ $2 =~ ^[0-9]+$ ]] && [[ $3 =~ ^(true|false)$ ]] || die "usage: sign-branch <branch> <mandatory number> <true|false (default branch)>"
+    need manifest-signing.se init-manifest-signing
+    t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    # Exact text: these lines in this order, LF-separated, no trailing newline. The mod reads it (key=value lines
+    # after the header) and checks branch= against the branch it's on.
+    printf 'dg-branch-manifest\nbranch=%s\nmandatory=%s\ndefault=%s\nissued=%s' "$1" "$2" "$3" "$(date -u +%s)" > "$t/m"
+    sign_file manifest-signing "$t/m" "$t/m.sig"
+    echo "Put this in the $1 branch's manifest:" >&2
+    python3 -c 'import json,sys,base64; print(json.dumps({"signedPayload": {"payload": open(sys.argv[1]).read(), "policy": "dg-manifest", "signature": base64.b64encode(open(sys.argv[2],"rb").read()).decode(), "certificateChain": open(sys.argv[3]).read()}}, indent=2))' \
+      "$t/m" "$t/m.sig" "$HOME_DIR/manifest-signing-chain.pem" ;;
+  remind) # from the launchd agent: nags with an alert once the indirect CRL is 3+ days old
+    [ -f "$HOME_DIR/crl.pem" ] || exit 0
+    last=$("$OPENSSL" crl -in "$HOME_DIR/crl.pem" -noout -lastupdate | cut -d= -f2)
+    next=$("$OPENSSL" crl -in "$HOME_DIR/crl.pem" -noout -nextupdate | cut -d= -f2)
+    age=$(( ($(date -u +%s) - $(date -j -u -f "%b %e %H:%M:%S %Y %Z" "$last" +%s)) / 86400 ))
+    left=$(( ($(date -j -u -f "%b %e %H:%M:%S %Y %Z" "$next" +%s) - $(date -u +%s)) / 3600 ))
+    [ "$age" -ge 3 ] || exit 0
+    msg="The DG CRL was signed $age days ago and expires in $(( left / 24 )) days $(( left % 24 )) hours. When it expires, update signing stops working."
+    [ "$left" -le 0 ] && msg="The DG CRL HAS EXPIRED. Update signing is failing until you publish a new one."
+    choice=$(osascript -e "display alert \"Update the DG CRL\" message \"$msg\" as critical buttons {\"Later\", \"Update CRL now\"} default button \"Update CRL now\"" -e 'button returned of result' 2>/dev/null || true)
+    if [ "$choice" = "Update CRL now" ]; then
+      osascript -e "tell application \"Terminal\" to activate" -e "tell application \"Terminal\" to do script \"cd '$HERE' && ./dg-pki crl && ./dg-pki publish\"" > /dev/null
+    fi ;;
+  install-reminder) # launchd agent: dg-pki remind every 6 hours and at login
+    plist=$HOME/Library/LaunchAgents/guide.dungeons.dg-pki-remind.plist
+    mkdir -p "$HOME/Library/LaunchAgents"
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>guide.dungeons.dg-pki-remind</string>
+  <key>ProgramArguments</key><array><string>$HERE/dg-pki</string><string>remind</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string>
+    <key>DG_PKI_HOME</key><string>$HOME_DIR</string></dict>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>$HOME_DIR/remind.log</string>
+</dict></plist>
+EOF
+    launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$plist"
+    echo "Installed $plist: checks every 6 hours, alerts once the CRL is 3+ days old" ;;
+  status)
+    for n in root crl-signer release-ca signing manifest-ca manifest-signing; do [ -f "$HOME_DIR/$n.pem" ] && show "$n" || echo "  $n: not created"; done
+    for c in root-crl.pem crl.pem; do
+      [ -f "$HOME_DIR/$c" ] && "$OPENSSL" crl -in "$HOME_DIR/$c" -noout -nextupdate | sed "s/^/  $c: /" || echo "  $c: not created"
+    done
+    grep -v '^#' "$HOME_DIR/revoked.txt" 2>/dev/null | sed 's/^/  revoked: /' || true ;;
+  *)
+    cat >&2 <<EOF
+usage: dg-pki <command>
+  init-root          root key + self-signed certificate (20 years)
+  init-crl-signer    CRL signer, issued by the root (10 years)
+  init-release-ca    Release CA, issued by the root (10 years)
+  init-manifest-ca   Manifest CA, issued by the root (10 years)
+  init-signing       Secure Enclave key for jars, certified by the Release CA (until its end)
+  init-manifest-signing   Secure Enclave key for manifests, certified by the Manifest CA (until its end)
+  retire-signing <reason>, retire-manifest-signing <reason>
+                     revoke that certificate and destroy its key (then init-..., crl, publish)
+  revoke <cert> <reason>   add to the revocation list (then crl / crl-root, publish)
+  crl                indirect CRL by the CRL signer (14 days), for both CAs and their signing certificates
+  crl-root           the root's CRL (13 months), for the CRL signer
+  init-publish       deploy key for Dungeons-Guide/pki (adds it with gh)
+  publish            CRLs and certificates to $PKI_URL (a commit to Dungeons-Guide/pki)
+  sign <file>        detached signature <file>.sig, chain signing-chain.pem
+  sign-json <file>   the same signature as {"policy","signature","certificateChain"} JSON on stdout (for builds)
+  sign-branch <branch> <mandatory> <true|false>   the branch's signedPayload (mandatory version, default branch), for its manifest
+  install-reminder   every 6 hours, an alert to run crl + publish once the CRL is 3+ days old
+  status             certificates, CRLs and revocations
+Files: $HOME_DIR
+EOF
+    exit 2 ;;
+esac
